@@ -1,7 +1,7 @@
 ﻿## Interface: 30000
 ## LoadOnDemand: 1
 ## Title: Lib: Deformat-2.0
-## Notes: A library to deformat format strings.
+## Notes: |@Version: 999999@|A library to deformat format strings.
 ## Author: ckknight
 ## X-eMail: ckknight@gmail.com
 ## Version: 1.0 $Revision: 3817 $

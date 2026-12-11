@@ -1,6 +1,6 @@
 ## Interface: 30300
 ## Title: EProll
-## Notes: EProll
+## Notes: |@Version: 999999@|EProll
 ## Author: Altruist
 ## Version: 1.5.0
 ## SavedVariables: EProllDB

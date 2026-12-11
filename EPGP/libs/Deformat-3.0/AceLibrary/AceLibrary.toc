@@ -1,7 +1,7 @@
 ## Interface: 30000
 
 ## Title: Lib: AceLibrary
-## Notes: AddOn development framework
+## Notes: |@Version: 999999@|AddOn development framework
 ## Author: Ace Development Team
 ## X-Website: http://www.wowace.com
 ## X-Category: Library
