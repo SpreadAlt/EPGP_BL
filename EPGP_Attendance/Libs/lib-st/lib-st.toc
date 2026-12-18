@@ -1,6 +1,6 @@
 ## Interface: 30200
 ## Title: lib-st |cff7f7fff -Ace3-|r
-## Notes: |@Version: 999999@|Does stuff for sachmo
+## Notes: Does stuff for sachmo
 ## Author: ddumont (Sachmo - Arthas {TG}) 
 ## Version: v3.6 
 ## OptionalDeps: Ace3

@@ -341,7 +341,8 @@ local standbyLastRequest = 0
 local standbyLastReply = {}
 local standbyGroupKey
 local standbyCleanupElapsed = 0
-local standbyOfflineLimit = 30 * 60
+local standbyOfflineLimit = 15 * 60
+local excluded = {}
 local standbySyncFrame = CreateFrame("Frame")
 
 local function StandbyShortName(name)
@@ -417,11 +418,13 @@ local function StandbyStore()
   if type(store.entries) ~= "table" then store.entries = {} end
   if type(store.clock) ~= "number" then store.clock = 0 end
   if type(store.offlineSince) ~= "table" then store.offlineSince = {} end
+  if type(store.excludedEntries) ~= "table" then store.excludedEntries = {} end
+  if type(store.excludedSince) ~= "table" then store.excludedSince = {} end
   return store
 end
 
-local function StandbyPacket(name, entry)
-  return table.concat({"U", name, tostring(entry[1]), tostring(entry[2]),
+local function StandbyPacket(name, entry, kind)
+  return table.concat({kind or "U", name, tostring(entry[1]), tostring(entry[2]),
                        tostring(entry[3]), entry[4]}, "\t")
 end
 
@@ -447,6 +450,7 @@ local function StandbyLoad()
   if profile == standbyProfile then return end
   standbyProfile = profile
   wipe(selected)
+  wipe(excluded)
   selected._count = 0
   local store = StandbyStore()
   if store then
@@ -454,6 +458,11 @@ local function StandbyLoad()
       if type(name) == "string" and type(entry) == "table" and entry[1] == 1 then
         selected[name] = true
         selected._count = selected._count + 1
+      end
+    end
+    for name, entry in pairs(store.excludedEntries) do
+      if type(name) == "string" and type(entry) == "table" and entry[1] == 1 then
+        excluded[name] = true
       end
     end
   end
@@ -465,10 +474,12 @@ local function StandbyLoad()
   DestroyStandings()
 end
 
-local function StandbyMerge(name, state, stamp, order, author)
+local function StandbyMerge(name, state, stamp, order, author, kind)
   local store = StandbyStore()
   if not store then return end
-  local current = store.entries[name]
+  local entries = kind == "X" and store.excludedEntries or store.entries
+  local missingSince = kind == "X" and store.excludedSince or store.offlineSince
+  local current = entries[name]
   if current and (
       current[2] > stamp or
       (current[2] == stamp and current[3] > order) or
@@ -477,20 +488,54 @@ local function StandbyMerge(name, state, stamp, order, author)
     return
   end
   store.clock = math.max(store.clock, order)
-  store.entries[name] = {state, stamp, order, author}
-  store.offlineSince[name] = nil
-  local was = not not selected[name]
+  entries[name] = {state, stamp, order, author}
+  missingSince[name] = nil
+  local flags = kind == "X" and excluded or selected
+  local was = not not flags[name]
   local now = state == 1
   if was ~= now then
     if now then
-      selected[name] = true
-      selected._count = selected._count + 1
+      flags[name] = true
+      if kind ~= "X" then selected._count = selected._count + 1 end
     else
-      selected[name] = nil
-      selected._count = math.max(0, selected._count - 1)
+      flags[name] = nil
+      if kind ~= "X" then selected._count = math.max(0, selected._count - 1) end
     end
     DestroyStandings()
   end
+end
+
+local function ExcludeChange(name, enabled)
+  name = StandbyShortName(name)
+  if not name or not string.match(name, "^[^%c|\t]+$") then return end
+  local store = StandbyStore()
+  if not store or (not not excluded[name]) == (not not enabled) then return end
+  store.clock = store.clock + 1
+  local me = UnitName("player") or ""
+  local entry = {enabled and 1 or 0, time(), store.clock, me}
+  store.excludedEntries[name] = entry
+  store.excludedSince[name] = nil
+  excluded[name] = enabled and true or nil
+  DestroyStandings()
+  if StandbyOfficer(me) and StandbyGroupChannel() then
+    StandbyEnqueue(StandbyPacket(name, entry, "X"))
+  end
+end
+
+function EPGP:IsMemberExcluded(name)
+  local member = main_data[name] or name
+  if excluded[name] or excluded[member] then return true end
+  for character, flag in pairs(excluded) do
+    if flag and (main_data[character] or character) == member then return true end
+  end
+  return false
+end
+
+function EPGP:ToggleExcludeMember(name)
+  name = StandbyShortName(name)
+  if not name or not StandbyOfficer(UnitName("player")) then return false end
+  ExcludeChange(name, not excluded[name])
+  return excluded[name] and true or false
 end
 
 local function StandbyChange(name, enabled)
@@ -520,46 +565,44 @@ end
 
 local function StandbyCleanup()
   if not IsInGuild() or not StandbyOfficer(UnitName("player")) then return end
-  if type(GS.IsCurrentState) == "function" and not GS:IsCurrentState() then return end
   local store = StandbyStore()
   if not store then return end
-  local online = {}
-  local known = {}
-  for i = 1, GetNumGuildMembers(true) do
-    local character, _, _, _, _, _, _, _, isOnline = GetGuildRosterInfo(i)
-    character = StandbyShortName(character)
-    if character and type(isOnline) == "boolean" then
-      local main = main_data[character] or character
-      known[character] = true
-      known[main] = true
-      if isOnline then
-        online[character] = true
-        online[main] = true
-      end
+  local active = {}
+  local channel = StandbyGroupChannel()
+  local count = channel == "RAID" and GetNumRaidMembers() or
+                (channel == "PARTY" and GetNumPartyMembers() or 0)
+  for i = 1, count do
+    local unit = (channel == "RAID" and "raid" or "party") .. i
+    local member = StandbyShortName(UnitName(unit))
+    if member and (not UnitIsConnected or UnitIsConnected(unit)) then
+      active[member] = true
+      active[main_data[member] or member] = true
     end
   end
+  local me = UnitName("player")
+  if me and channel then active[me] = true; active[main_data[me] or me] = true end
   local now = time()
-  local expired = {}
-  for name, value in pairs(selected) do
-    if value == true and name ~= "_count" then
-      local main = main_data[name] or name
-      if online[name] or online[main] or StandbyInGroup(name) then
-        store.offlineSince[name] = nil
-      elseif known[name] or known[main] then
-        local since = store.offlineSince[name]
-        if type(since) ~= "number" or since > now then
-          store.offlineSince[name] = now
-        elseif now - since >= standbyOfflineLimit then
-          table.insert(expired, name)
+  local function CleanupFlags(flags, missing, change)
+    local expired = {}
+    for name, enabled in pairs(flags) do
+      if enabled == true and name ~= "_count" then
+        local main = main_data[name] or name
+        if active[name] then
+          missing[name] = nil
+        else
+          local since = missing[name]
+          if type(since) ~= "number" or since > now then
+            missing[name] = now
+          elseif now - since >= standbyOfflineLimit then
+            expired[#expired + 1] = name
+          end
         end
-      else
-        store.offlineSince[name] = nil
       end
     end
+    for _, name in ipairs(expired) do change(name, false) end
   end
-  for _, name in ipairs(expired) do
-    StandbyChange(name, false)
-  end
+  CleanupFlags(selected, store.offlineSince, StandbyChange)
+  CleanupFlags(excluded, store.excludedSince, ExcludeChange)
 end
 
 function EPGP:StandbyCHAT_MSG_ADDON(event, prefix, message, channel, sender)
@@ -578,22 +621,24 @@ function EPGP:StandbyCHAT_MSG_ADDON(event, prefix, message, channel, sender)
     local store = StandbyStore()
     if not store then return end
     local delay = 0.1 + math.random() * 0.8
-    for name, entry in pairs(store.entries) do
-      if type(entry) == "table" and type(entry[1]) == "number" and
-         type(entry[2]) == "number" and type(entry[3]) == "number" and
-         type(entry[4]) == "string" then
-        StandbyEnqueue(StandbyPacket(name, entry), "WHISPER", sender, delay)
+    for _, source in ipairs({{"U", store.entries}, {"X", store.excludedEntries}}) do
+      for name, entry in pairs(source[2]) do
+        if type(entry) == "table" and type(entry[1]) == "number" and
+           type(entry[2]) == "number" and type(entry[3]) == "number" and
+           type(entry[4]) == "string" then
+          StandbyEnqueue(StandbyPacket(name, entry, source[1]), "WHISPER", sender, delay)
+        end
       end
     end
   else
-    local name, state, stamp, order, author = string.match(message,
-      "^U\t([^\t]+)\t([01])\t(%d+)\t(%d+)\t([^\t]+)$")
+    local kind, name, state, stamp, order, author = string.match(message,
+      "^([UX])\t([^\t]+)\t([01])\t(%d+)\t(%d+)\t([^\t]+)$")
     if not name then return end
     if #name > 48 or #author > 48 or StandbyShortName(author) ~= StandbyShortName(sender) then return end
     if not StandbyOfficer(author) then return end
     stamp, order = tonumber(stamp), tonumber(order)
     if not stamp or not order or stamp > time() + 86400 or order > 1000000000 then return end
-    StandbyMerge(name, tonumber(state), stamp, order, author)
+    StandbyMerge(name, tonumber(state), stamp, order, author, kind)
   end
 end
 
@@ -925,9 +970,9 @@ function EPGP:GetNumMembersInAwardList()
   local included = {}
   for i=1,self:GetNumMembers() do
     local name = self:GetMember(i)
-    if self:IsMemberInAwardList(name) or
+    if not self:IsMemberExcluded(name) and (self:IsMemberInAwardList(name) or
        (not UnitInRaid("player") and GetNumPartyMembers() > 0 and
-        (name == UnitName("player") or UnitInParty(name))) then
+        (name == UnitName("player") or UnitInParty(name)))) then
       local ep, gp, main = self:GetEPGP(name)
       local member = main or name
       if ep and not included[member] then
@@ -942,9 +987,10 @@ function EPGP:GetMembersInAwardList()
   return selected
 end
 function EPGP:CanMassAwardEP()
-  return not not (UnitInRaid("player") or selected._count > 0)
+  return not not (UnitInRaid("player") or GetNumPartyMembers() > 0 or selected._count > 0)
 end
 function EPGP:IsMemberInAwardList(name)
+  if self:IsMemberExcluded(name) then return false end
   if UnitInRaid("player") then
     -- If we are in raid the member is in the award list if it is in
     -- the raid or the selected list.
@@ -999,6 +1045,7 @@ local specialRanks = {
   ["ГА"] = true, --test
 }
 
+local VerifyEPChanges
 function EPGP:DecayEPGP()
 
 local decay_val = 0.10
@@ -1006,6 +1053,8 @@ local base_bonus = 150
 local reason = "Decay"
 local numMembers = GetNumGuildMembers(true)
 local decay_amt = 0
+  local decayVerify = {kind = "decay", entries = {}, started = GetTime()}
+  callbacks:Fire("Decay", 10)
 
 for name, _ in pairs(ep_data) do
   local ep, gp, main = self:GetEPGP(name)
@@ -1042,9 +1091,14 @@ for name, _ in pairs(ep_data) do
                 end
 
                 if amount_to_change ~= 0 then
+                  local before = ep
                   local success, err = pcall(function()
                   self:IncEPBy(name, reason, amount_to_change, true, false)
                   end)
+                  if success then
+                    table.insert(decayVerify.entries, {name=name, before=before,
+                       expected=math.max(-5000, before + amount_to_change)})
+                  end
 
                   if not success then
                     print("Error for " .. name .. ": " .. tostring(err))
@@ -1052,7 +1106,8 @@ for name, _ in pairs(ep_data) do
                     end
                     end
                     end
-                    end
+  if VerifyEPChanges and #decayVerify.entries > 0 then VerifyEPChanges(decayVerify) end
+end
 
 function EPGP:GetEPGP(name)
   local main = main_data[name]
@@ -1225,24 +1280,31 @@ local massEPFrame = CreateFrame("Frame")
 local massEPJob
 local massEPQueue = {}
 local massEPElapsed = 0
+local verificationQueue = {}
 massEPFrame:Hide()
 EPWorkBusy = function()
   return massEPJob ~= nil or #massEPQueue > 0
+end
+
+VerifyEPChanges = function(job)
+  if not job or #job.entries == 0 then return end
+  job.verifyStarted = GetTime()
+  verificationQueue[#verificationQueue + 1] = job
+  massEPFrame:Show()
 end
 
 local function CompleteMassEPJob(job)
   massEPJob = nil
   if job.kind == "mass" and (next(job.awarded) or next(job.extras_awarded)) then
     if next(job.extras_awarded) then
-      callbacks:Fire("MassEPAward", job.awarded, job.reason, job.amount,
-                     job.extras_awarded, job.extras_reason, job.extras_amount)
+      callbacks:Fire("MassEPAward",job.awarded,job.reason,job.amount,
+        job.extras_awarded,job.extras_reason,job.extras_amount)
     else
-      callbacks:Fire("MassEPAward", job.awarded, job.reason, job.amount)
+      callbacks:Fire("MassEPAward",job.awarded,job.reason,job.amount)
     end
   end
-  if #massEPQueue == 0 then
-    massEPFrame:Hide()
-  end
+  VerifyEPChanges(job)
+  if #massEPQueue == 0 and #verificationQueue == 0 then massEPFrame:Hide() end
 end
 
 local function QueueEPWork(job)
@@ -1262,9 +1324,7 @@ function EPGP:QueueEPBy(name, reason, amount)
   end
   if type(reason) ~= "string" or reason == "" or type(amount) ~= "number" or
      amount ~= math.floor(amount + 0.5) or amount == 0 or
-     amount < -99999 or amount > 99999 then
-    return false
-  end
+     amount < -99999 or amount > 99999 then return false end
   if not IsInGuild() or not CanEditOfficerNote() then
     self:Print("Нет доступа к изменению EP.")
     return false
@@ -1274,28 +1334,58 @@ function EPGP:QueueEPBy(name, reason, amount)
     return false
   end
   return QueueEPWork({kind = "single", name = name, reason = reason,
-                      amount = amount, created = GetTime()})
+                      amount = amount, entries = {}, created = GetTime()})
+end
+
+local function PollVerification()
+  local now = GetTime()
+  for i = #verificationQueue, 1, -1 do
+    local job = verificationQueue[i]
+    if now - job.verifyStarted >= 1.5 then
+      local pending, failed = 0, {}
+      for _, change in ipairs(job.entries) do
+        local current = EPGP:GetEPGP(change.name)
+        if type(current) ~= "number" or current ~= change.expected then
+          pending = pending + 1
+          if now - job.verifyStarted >= 18 then
+            failed[#failed + 1] = change.name
+          end
+        end
+      end
+      if pending == 0 then
+        EPGP:Print("EP проверены: " .. #job.entries .. " изменений (" .. (job.reason or job.kind) .. ").")
+        table.remove(verificationQueue, i)
+      elseif now - job.verifyStarted >= 18 then
+        EPGP:Print("EP не подтверждены (" .. #failed .. "): " .. table.concat(failed, ", ") ..
+          ". Проверьте заметки вручную; повторного начисления не будет.")
+        table.remove(verificationQueue, i)
+      end
+    end
+  end
 end
 
 massEPFrame:SetScript("OnUpdate", function(self, elapsed)
   massEPElapsed = massEPElapsed + elapsed
   if massEPElapsed < 0.2 then return end
   massEPElapsed = 0
+  if #verificationQueue > 0 then PollVerification() end
+  if not massEPJob then massEPJob = table.remove(massEPQueue, 1) end
   if not massEPJob then
-    massEPJob = table.remove(massEPQueue, 1)
-    if not massEPJob then self:Hide() return end
+    if #verificationQueue == 0 then self:Hide() end
+    return
   end
   local job = massEPJob
   if not IsInGuild() or not CanEditOfficerNote() then
     EPGP:Print("Очередь EP остановлена: нет доступа к заметкам гильдии.")
     massEPJob = nil
     wipe(massEPQueue)
-    self:Hide()
+    if #verificationQueue == 0 then self:Hide() end
     return
   end
   if not GS:IsCurrentState() then
-    if job.kind == "single" and GetTime() - job.created > 60 then
-      EPGP:Print("Списание EP не выполнено за 60 секунд: " .. job.name)
+    if GetTime() - (job.created or GetTime()) > 60 then
+      EPGP:Print("EP: синхронизация гильдии недоступна более 60 секунд; оставшаяся часть начисления остановлена.")
+      if job.kind == "mass" then job.entries = job.verify end
       CompleteMassEPJob(job)
     end
     return
@@ -1305,34 +1395,37 @@ massEPFrame:SetScript("OnUpdate", function(self, elapsed)
       CompleteMassEPJob(job)
       return
     end
+    local before = EPGP:GetEPGP(job.name)
     EPWorkProcessing = true
     local ok, result = pcall(EPGP.IncEPBy, EPGP, job.name, job.reason, job.amount)
     EPWorkProcessing = false
     if not ok then
       EPGP:Print("Ошибка изменения EP для " .. job.name .. ": " .. tostring(result))
+    elseif result and before then
+      job.entries[1] = {name=result, before=before,
+        expected=math.max(-5000, before + job.amount)}
     end
     CompleteMassEPJob(job)
     return
   end
   local entry = job.entries[job.index]
-  if not entry then
-    CompleteMassEPJob(job)
-    return
-  end
+  if not entry then CompleteMassEPJob(job); return end
   job.index = job.index + 1
+  local before = EPGP:GetEPGP(entry.name)
   local ok, recipient = pcall(EPGP.IncEPBy, EPGP, entry.name, entry.reason, entry.amount, true)
-  if ok then
-    if recipient then
-      if entry.extras then
-        job.extras_awarded[recipient] = true
-      else
-        job.awarded[recipient] = true
-      end
+  if ok and recipient and before then
+    job.verify[#job.verify+1] = {name=recipient,before=before,
+      expected=math.max(-5000, before + entry.amount)}
+    if entry.extras then
+      job.extras_awarded[recipient] = true
+    else
+      job.awarded[recipient] = true
     end
-  else
+  elseif not ok then
     EPGP:Print("Ошибка массового начисления EP для " .. entry.name .. ": " .. tostring(recipient))
   end
   if job.index > #job.entries then
+    job.entries = job.verify
     CompleteMassEPJob(job)
   end
 end)
@@ -1351,6 +1444,10 @@ function EPGP:IncMassEPBy(reason, amount)
   local extras_amount = math.floor(global_config.extras_p * 0.01 * amount)
   local extras_reason = "Замена: " .. reason
   local extras_mains = {}
+  local excluded_mains = {}
+  for name, flagged in pairs(excluded) do
+    if flagged then excluded_mains[main_data[name] or name] = true end
+  end
   local processed = {}
   local entries = {}
 
@@ -1365,9 +1462,9 @@ function EPGP:IncMassEPBy(reason, amount)
 
   for i=1,EPGP:GetNumMembers() do
     local name = EPGP:GetMember(i)
-    if EPGP:IsMemberInAwardList(name) or
+    if not EPGP:IsMemberExcluded(name) and (EPGP:IsMemberInAwardList(name) or
        (not UnitInRaid("player") and GetNumPartyMembers() > 0 and
-        (name == UnitName("player") or UnitInParty(name))) then
+        (name == UnitName("player") or UnitInParty(name)))) then
       -- EPGP:GetMain() will return the input name if it doesn't find a main,
       -- so we can't use it to validate that this actually is a character who
       -- can recieve EP.
@@ -1376,7 +1473,7 @@ function EPGP:IncMassEPBy(reason, amount)
       -- valid member based on the name however.
       local ep, gp, main = EPGP:GetEPGP(name)
       local member = main or name
-      if ep and not processed[member] then
+      if ep and not processed[member] and not excluded_mains[member] then
         processed[member] = true
         if extras_mains[member] then
           if extras_amount ~= 0 then
@@ -1396,10 +1493,12 @@ function EPGP:IncMassEPBy(reason, amount)
     index = 1,
     awarded = {},
     extras_awarded = {},
+    verify = {},
     amount = amount,
     reason = reason,
     extras_amount = extras_amount,
     extras_reason = extras_reason,
+    created = GetTime(),
   }
   if not QueueEPWork(job) then return false end
   local announced = {}

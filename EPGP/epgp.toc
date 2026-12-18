@@ -1,9 +1,9 @@
 ## Interface: 30300
 ## LoadOnDemand: 1
 ## Title: EPGP
-## Notes: |@Version: 999999@|Effort Points/Gear Points Loot System
+## Notes: |@Version: 999999@| Effort Points/Gear Points Loot System
 ## Author: Alkis Evlogimenos, for sirus fxpw, fallafell, buster
-## Version: 6.1.0
+## Version: 6.1.1
 ## OptionalDeps: DBM-Core BigWigs_Core
 ## SavedVariables: EPGP_DB
 ## X-Category: Guild
@@ -40,10 +40,12 @@ LibLootNotify-1.0.lua
 localization\localization.xml
 
 epgp.lua
+BossRewards.lua
 epgp_options.lua
 epgp_recurring.lua
 epgp_minimap.lua
 
+chat_delivery.lua
 announce.lua
 
 boss.lua
@@ -56,4 +58,3 @@ ui.lua
 warnings.lua
 whisper.lua
 
-debug.xml

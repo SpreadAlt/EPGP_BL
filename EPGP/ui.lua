@@ -28,6 +28,7 @@ local function DebugPoints(frame, name)
 end
 
 local SIDEFRAMES = {}
+local EPGPBossAwardFrame
 local function ToggleOnlySideFrame(frame)
     for _, f in ipairs(SIDEFRAMES) do
         if f == frame then
@@ -99,6 +100,7 @@ local function CreateEPGPFrame()
 
     local cb = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     cb:SetPoint("TOPRIGHT", f, "TOPRIGHT", -30, -8)
+    f.closeButton = cb
 
     f:SetScript("OnHide", ToggleOnlySideFrame)
 end
@@ -2043,6 +2045,147 @@ local function CreateEPGPSideFrame3()
       end)
   end
 
+local function CreateEPGPBossAwardFrame()
+    if EPGPBossAwardFrame then return end
+    local f = CreateFrame("Frame", "EPGPBossAwardFrame", EPGPFrame)
+    EPGPBossAwardFrame = f
+    table.insert(SIDEFRAMES, f)
+    f:Hide()
+    f:EnableMouse(true)
+    f:SetWidth(384)
+    f:SetHeight(512)
+    f:SetPoint("TOPLEFT", EPGPFrame, "TOPRIGHT", -33, -20)
+
+    local h = f:CreateTexture(nil, "ARTWORK")
+    h:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Header")
+    h:SetWidth(340)
+    h:SetHeight(68)
+    h:SetPoint("TOP", -9, 12)
+
+    local title=f:CreateFontString(nil,"ARTWORK","GameFontNormal")
+    title:SetPoint("TOP",h,"TOP",0,-15)
+    title:SetText("Начисление за боссов")
+
+    local t = f:CreateTexture(nil, "OVERLAY")
+    t:SetTexture("Interface\\DialogFrame\\UI-DialogBox-Corner")
+    t:SetWidth(32)
+    t:SetHeight(32)
+    t:SetPoint("TOPRIGHT", f, "TOPRIGHT", -6, -7)
+
+    f:SetBackdrop({
+       bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",
+       edgeFile="Interface\\DialogFrame\\UI-DialogBox-Border",
+       tile=true, tileSize=32, edgeSize=32,
+       insets={left=11,right=12,top=12,bottom=11}})
+    f:SetBackdropColor(0, 0, 0, 0.94)
+    f:SetBackdropBorderColor(0.65, 0.5, 0.28, 1)
+
+    local close=CreateFrame("Button",nil,f,"UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT",f,"TOPRIGHT",-2,-3)
+
+    local sectionsByKey = {}
+    for _,section in ipairs(EPGPBL_BossRewards or {}) do
+      sectionsByKey[section.key] = section
+    end
+    local columns = {
+      {"bc25", "icc25", "za10"},
+      {"rs25", "icc25h", "kara10h"},
+    }
+    for columnIndex,keys in ipairs(columns) do
+      local left = columnIndex == 1 and 16 or 201
+      local cursor = 37
+      for _,key in ipairs(keys) do
+        local section = sectionsByKey[key]
+        if section then
+          local header = f:CreateFontString(nil,"ARTWORK","GameFontNormalSmall")
+          header:SetPoint("TOPLEFT",f,"TOPLEFT",left,-cursor)
+          header:SetWidth(166)
+          header:SetHeight(16)
+          header:SetJustifyH("CENTER")
+          header:SetText(section.title)
+          cursor = cursor + 17
+          for _,boss in ipairs(section.bosses) do
+            local b = CreateFrame("Button",nil,f,"UIPanelButtonTemplate")
+            b:SetNormalFontObject("GameFontNormalSmall")
+            b:SetWidth(166)
+            b:SetHeight(16)
+            b:SetPoint("TOPLEFT",f,"TOPLEFT",left,-cursor)
+            b:SetText(boss[1] .. " - " .. boss[2])
+            b:SetScript("OnClick",function()
+              if not EPGP:IncMassEPBy(boss[1],boss[2]) then
+                EPGP:Print("Не удалось начать начисление за "..boss[1])
+              end
+            end)
+            cursor = cursor + 16
+          end
+          cursor = cursor + 5
+        end
+      end
+    end
+end
+
+local function CreateEPGPQuickActions(award)
+    local toggle=CreateFrame("Button",nil,award:GetParent(),"UIPanelButtonTemplate")
+    toggle:SetWidth(18)
+    toggle:SetHeight(20)
+    toggle:SetText("v")
+    toggle:SetPoint("BOTTOMLEFT",award,"TOPLEFT",0,3)
+
+    local panel=CreateFrame("Frame","EPGPQuickActionsFrame",EPGPFrame)
+    panel:SetWidth(325)
+    panel:SetHeight(44)
+    panel:SetPoint("TOPLEFT",award,"BOTTOMLEFT",0,-7)
+    panel:EnableMouse(true)
+    panel:Hide()
+    panel:SetBackdrop({
+        bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
+        edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
+        tile = true,
+        tileSize = 32,
+        edgeSize = 32,
+        insets = { left = 11, right = 12, top = 12, bottom = 11 }
+    })
+
+    panel:SetBackdropColor(0, 0, 0, 0.94)
+    panel:SetBackdropBorderColor(0.65, 0.5, 0.28, 1)
+    local actions={
+      {"Отмена", 8, 58, function(name)
+         if not name then return false end
+         local log=EPGP:GetModule("log")
+         if log:CanUndo(name) then log:UndoLastAction(name); return true end
+       end},
+      {"Повторить", 70, 58, function(name)
+         if not name then return false end
+         local log=EPGP:GetModule("log")
+         if log:CanRedo(name) then log:RedoLastUndo(name); return true end
+       end},
+      {"-50", 132, 44, function(name)
+         return name and EPGP:QueueEPBy(name,"слак/масло/фласка",-50)
+       end},
+      {"-100", 180, 44, function(name)
+         return name and EPGP:QueueEPBy(name,"вайп",-100)
+       end},
+      {"Пунктуальность", 228, 89, function()
+         return EPGP:IncMassEPBy("Пунктуальность",50)
+       end},
+    }
+    for _,item in ipairs(actions) do
+      local b=CreateFrame("Button",nil,panel,"UIPanelButtonTemplate")
+      b:SetWidth(item[3]); b:SetHeight(20)
+      b:SetPoint("TOPLEFT",panel,"TOPLEFT",item[2],-12)
+      b:SetText(item[1])
+      b:SetScript("OnClick",function()
+        local ok,done=pcall(item[4], EPGPSideFrame and EPGPSideFrame.name)
+        if not ok or not done then
+          EPGP:Print("Действие не выполнено: выберите игрока и проверьте доступность операции.")
+        end
+      end)
+    end
+    toggle:SetScript("OnClick",function()
+       if panel:IsShown() then panel:Hide() else panel:Show() end
+    end)
+end
+
 local function CreateEPGPFrameStandings()
     -- Make the show everyone checkbox
     local f = CreateFrame("Frame", nil, EPGPFrame)
@@ -2111,6 +2254,7 @@ local function CreateEPGPFrameStandings()
 
     -- Make the second side frame
     CreateEPGPSideFrame2()
+    CreateEPGPBossAwardFrame()
 
     -- Make the main frame
     local main = CreateFrame("Frame", nil, EPGPFrame)
@@ -2139,6 +2283,13 @@ local function CreateEPGPFrameStandings()
             self:Disable()
         end
     end)
+    CreateEPGPQuickActions(award)
+    local bossToggle=CreateFrame("Button",nil,EPGPFrame,"UIPanelButtonTemplate")
+    bossToggle:SetWidth(18)
+    bossToggle:SetHeight(20)
+    bossToggle:SetText(">")
+    bossToggle:SetPoint("TOP",EPGPFrame.closeButton,"BOTTOM",0,-3)
+    bossToggle:SetScript("OnClick",function() ToggleOnlySideFrame(EPGPBossAwardFrame) end)
     local log = CreateFrame("Button", nil, main, "UIPanelButtonTemplate")
     log:SetNormalFontObject("GameFontNormalSmall")
     log:SetHighlightFontObject("GameFontHighlightSmall")
@@ -2344,16 +2495,31 @@ local function CreateEPGPFrameStandings()
         raidText:SetText("Рейд")
         raidText:SetTextColor(0.54, 1.0, 0.67)
         r.raidCheck.label = raidText
+        r.excludeCheck = CreateFrame("Frame", nil, r)
+        r.excludeCheck:SetWidth(30)
+        r.excludeCheck:SetHeight(16)
+        r.excludeCheck:SetBackdrop({bgFile="Interface\\Tooltips\\UI-Tooltip-Background",
+          edgeFile="Interface\\Tooltips\\UI-Tooltip-Border",
+          tile=false,edgeSize=10,
+          insets={left=2,right=2,top=2,bottom=2}})
+        r.excludeCheck:SetBackdropColor(0.35,0.07,0.07,0.9)
+        r.excludeCheck:SetBackdropBorderColor(1,0.18,0.18,0.95)
+        local exText=r.excludeCheck:CreateFontString(nil,"OVERLAY","GameFontHighlightSmall")
+        exText:SetPoint("CENTER",r.excludeCheck,"CENTER",0,0)
+        exText:SetText("Иск")
+        exText:SetTextColor(1,0.35,0.35)
         r.nameWidth = r.cells[1]:GetWidth() - 44
         r.cells[1]:SetWidth(r.nameWidth)
         r.cells[2]:ClearAllPoints()
         r.cells[2]:SetPoint("RIGHT", r, "RIGHT", -5, 0)
 
-        r:RegisterForClicks("LeftButtonDown")
+        r:RegisterForClicks("LeftButtonDown", "MiddleButtonDown")
         r:SetScript(
             "OnClick",
             function(self, value)
-                if IsShiftKeyDown() then
+                if value == "MiddleButton" and IsControlKeyDown() and IsShiftKeyDown() then
+                    EPGP:ToggleExcludeMember(self.name)
+                elseif IsShiftKeyDown() and value == "LeftButton" then
                     if EPGP:IsMemberInExtrasList(self.name) then
                         EPGP:DeSelectMember(self.name)
                     else
@@ -2415,21 +2581,33 @@ local function CreateEPGPFrameStandings()
             row.cells[2]:SetText(ep)
             row.check:Hide()
             row.raidCheck:Hide()
+            row.excludeCheck:Hide()
             local isExtra = EPGP:IsMemberInExtrasList(row.name)
             local inRaid = UnitInRaid(row.name)
-            row.cells[1]:SetWidth(inRaid and isExtra and row.nameWidth - 40 or row.nameWidth)
-            if isExtra then
-                row.check:Show()
+            local isExcluded=EPGP:IsMemberExcluded(row.name)
+            local anchor=row.cells[2]
+            local count=0
+            if isExcluded then
+                row.excludeCheck:ClearAllPoints()
+                row.excludeCheck:SetPoint("RIGHT",anchor,"LEFT",-5,0)
+                row.excludeCheck:Show()
+                anchor=row.excludeCheck
+                count=count+1
             end
             if inRaid then
                 row.raidCheck:ClearAllPoints()
-                if isExtra then
-                    row.raidCheck:SetPoint("RIGHT", row.check, "LEFT", -3, 0)
-                else
-                    row.raidCheck:SetPoint("RIGHT", row.cells[2], "LEFT", -6, 0)
-                end
+                row.raidCheck:SetPoint("RIGHT",anchor,"LEFT",-3,0)
                 row.raidCheck:Show()
+                anchor=row.raidCheck
+                count=count+1
             end
+            if isExtra then
+                row.check:ClearAllPoints()
+                row.check:SetPoint("RIGHT",anchor,"LEFT",-3,0)
+                row.check:Show()
+                count=count+1
+            end
+            row.cells[1]:SetWidth(math.max(60,row.nameWidth-count*33))
             row:SetAlpha(ep < minEP and 0.6 or 1)
             row:Show()
         else

@@ -1,6 +1,6 @@
 ## Interface: 20400
 ## Title: Lib: LibStub
-## Notes: |@Version: 999999@|Universal Library Stub
+## Notes: Universal Library Stub
 ## Credits: Kaelten, Cladhaire, ckknight, Mikk, Ammo, Nevcairiel
 ## X-Website: http://jira.wowace.com/browse/LS
 ## X-Category: Library

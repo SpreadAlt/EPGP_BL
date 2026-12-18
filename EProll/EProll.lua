@@ -5,7 +5,7 @@ BINDING_HEADER_EPROLL = "EProll"
 BINDING_NAME_EPROLL_AUCTION_MOUSEOVER = "Объявить предмет под курсором на аукцион"
 
 local ADDON = "EProll"
-local VERSION = "1.5.0"
+local VERSION = "1.5.1"
 local SYNC_PREFIX = "EProll"
 local VERSION_CHECK_PREFIX = "EPRVER1"
 local MIN_BID = 100
@@ -31,6 +31,11 @@ local state = {
     excludedBids = {},
     includeOff = false,
     mainBid = true,
+    bossAward = false,
+    autoBidEnabled = false,
+    autoBidLimit = 0,
+    autoBidAt = 0,
+    autoBidPending = nil,
     loot = {},
     auctionWindowVisible = false,
     owner = nil,
@@ -88,11 +93,31 @@ local function LocalPrint(msg)
 end
 
 local function RawSendChat(msg, channel)
-    if ChatThrottleLib and type(ChatThrottleLib.SendChatMessage) == "function" then
-        ChatThrottleLib:SendChatMessage("NORMAL", "EProll", msg, channel)
-    else
-        _G.SendChatMessage(msg, channel)
+    if _G.EPGPBL_ChatSend then
+        return _G.EPGPBL_ChatSend(msg, channel, nil, nil, true)
     end
+    return _G.SendChatMessage(msg, channel)
+end
+
+local function ImmediateBidChat(msg, channel)
+    if type(msg) ~= "string" or #msg == 0 or #msg > 255 then
+        LocalPrint("Ставка или предупреждение имеет недопустимую длину.")
+        return false
+    end
+    local ok, err = pcall(_G.SendChatMessage, msg, channel)
+    if not ok then
+        LocalPrint("Не удалось отправить сообщение в чат: " .. tostring(err))
+        return false
+    end
+    return true
+end
+
+local function NotifyBidError(msg)
+    if IsDebugChat() then
+        return ImmediateBidChat("EProll: " .. tostring(msg), "SAY")
+    end
+    LocalPrint(msg)
+    return true
 end
 
 local function Notify(msg)
@@ -105,13 +130,11 @@ end
 
 local function SendAddonChat(msg, channel)
     if IsDebugChat() then
-        RawSendChat(msg, "SAY")
-        return true
+        return RawSendChat(msg, "SAY")
     end
 
     if channel == "RAID_WARNING" or channel == "RAID" or channel == "GUILD" or channel == "SAY" then
-        RawSendChat(msg, channel)
-        return true
+        return RawSendChat(msg, channel)
     end
 
     return false
@@ -195,6 +218,124 @@ local function GetEP(name)
         return nil
     end
     return ep
+end
+
+local function CurrentRaidMode()
+    if type(GetInstanceInfo) ~= "function" then return nil end
+    local _,_,difficulty,_,_,_,_,instanceID = GetInstanceInfo()
+    if instanceID == 631 then
+        if difficulty == 4 then return "icc25h" end
+        if difficulty == 2 then return "icc25" end
+    elseif instanceID == 724 and difficulty == 2 then
+        return "rs25"
+    elseif (instanceID == 565 or instanceID == 544) and difficulty == 2 then
+        return "bc25"
+    elseif instanceID == 532 and (difficulty == 3 or difficulty == 1) then
+        return "kara10h"
+    elseif instanceID == 568 and difficulty == 1 then
+        return "za10"
+    end
+    return nil
+end
+
+local function FindBossInRewards(bossKey)
+    for _,section in ipairs(EPGPBL_BossRewards or {}) do
+        for _,boss in ipairs(section.bosses) do
+            if boss[3] == bossKey then return boss,section.key end
+        end
+    end
+    return nil
+end
+
+local function BossItemID(itemLink)
+    if type(itemLink) == "number" then return math.floor(itemLink) end
+    if type(itemLink) ~= "string" then return nil end
+    return tonumber(string.match(itemLink, "item:(%d+)")) or
+           tonumber(string.match(itemLink, "^%s*(%d+)%s*$"))
+end
+
+local function FindBossForItem(itemLink)
+    local itemID=BossItemID(itemLink)
+    if not itemID then return nil,nil,"no_item_id" end
+    if type(EProllBossLootDB)~="table" or type(EProllBossLootDB.itemToBoss)~="table" then
+        return nil,nil,"database_missing"
+    end
+    local db=EProllBossLootDB
+    local mode=CurrentRaidMode()
+    if mode then
+        local itemKey=mode..":"..itemID
+        if db.ambiguousItems and db.ambiguousItems[itemKey] then
+            return nil,nil,"ambiguous"
+        end
+        local key=db.itemToBoss[itemKey]
+        if type(key)~="string" then return nil,nil,"not_found_in_mode" end
+        local boss=FindBossInRewards(key)
+        if not boss then return nil,nil,"reward_missing" end
+        return boss,key,"instance"
+    end
+    local suffix=":"..itemID
+    local candidate=nil
+    local count=0
+    for itemKey,bossKey in pairs(db.itemToBoss) do
+        if type(itemKey)=="string" and string.sub(itemKey,-#suffix)==suffix then
+            candidate=bossKey
+            count=count+1
+            if count>1 then return nil,nil,"ambiguous_modes" end
+        end
+    end
+    if db.ambiguousItems then
+        for itemKey in pairs(db.ambiguousItems) do
+            if type(itemKey)=="string" and string.sub(itemKey,-#suffix)==suffix then
+                return nil,nil,"ambiguous"
+            end
+        end
+    end
+    if not candidate then return nil,nil,"not_found" end
+    local boss=FindBossInRewards(candidate)
+    if not boss then return nil,nil,"reward_missing" end
+    return boss,candidate,"unique_database_match"
+end
+
+local function AwardAuctionBoss()
+    if not state.bossAward then return false end
+    if not IsAuctionOwner() or not CanManageAuction() then
+        LocalPrint("Награда за босса не выдана: завершать аукцион должен его организатор.")
+        return false
+    end
+    local boss,key,reason=FindBossForItem(state.itemLink)
+    if not boss then
+        if reason=="ambiguous" or reason=="ambiguous_modes" then
+            LocalPrint("Награда за босса не выдана: предмет неоднозначен в AtlasLoot ("..tostring(reason)..").")
+        elseif reason=="database_missing" then
+            LocalPrint("Награда за босса не выдана: не загружен BossLootDB.lua.")
+        else
+            LocalPrint("Награда за босса не выдана: "..tostring(reason)..". Проверьте /eprollboss "..tostring(BossItemID(state.itemLink) or "?")..".")
+        end
+        return false
+    end
+    if not EPGP or type(EPGP.IncMassEPBy)~="function" then
+        LocalPrint("Награда за босса не выдана: EPGP недоступен.")
+        return false
+    end
+    if type(EPGP.CanQueueMassEP)=="function" and not EPGP:CanQueueMassEP(boss[1],boss[2]) then
+        LocalPrint("Награда за босса не запущена: EPGP запрещает массовое начисление (проверьте рейд/замены, права на заметки и состояние гильдии).")
+        return false
+    end
+    if type(EPGP.GetNumMembersInAwardList)=="function" and EPGP:GetNumMembersInAwardList()==0 then
+        LocalPrint("Награда за босса не запущена: нет доступных участников для начисления EP.")
+        return false
+    end
+    local ok,result=pcall(EPGP.IncMassEPBy,EPGP,boss[1],boss[2])
+    if not ok then
+        LocalPrint("Ошибка начисления за босса: "..tostring(result))
+        return false
+    end
+    if result then
+        LocalPrint("Награда за босса "..boss[1].." +"..boss[2].." EP поставлена в очередь EPGP ("..tostring(key)..").")
+        return true
+    end
+    LocalPrint("Награда за босса не запущена: EPGP отклонил очередь для "..tostring(key)..".")
+    return false
 end
 
 local bagMarks
@@ -871,6 +1012,76 @@ local function GetLeadingBid()
     return nil
 end
 
+local function SendBidAmount(amount)
+    if not state.active or type(amount)~="number" then return false end
+    amount=math.floor(amount)
+    if amount<MIN_BID then return false end
+    local name=ShortName(UnitName("player"))
+    local ep=name and GetEP(name)
+    if not ep or amount>ep then NotifyBidError("Недостаточно EP"); return false end
+    local ownBid=name and state.bids[name] or 0
+    if amount <= (ownBid or 0) then return false end
+    if GetNumRaidMembers()==0 and not IsDebugChat() then return false end
+    local text=tostring(amount)
+    if not state.mainBid then text=text.." офф" end
+    return ImmediateBidChat(text, IsDebugChat() and "SAY" or "RAID")
+end
+
+local function RaiseBidBy(delta)
+    local name=ShortName(UnitName("player"))
+    local own=state.bids[name] or 0
+    local leader=GetLeadingBid()
+    local base=math.max(own,leader and leader.amount or 0)
+    return SendBidAmount(math.max(MIN_BID,base+delta))
+end
+
+local function StopAutoBid()
+    state.autoBidEnabled=false
+    state.autoBidPending=nil
+    if auctionFrame and auctionFrame.autoBidButton then
+        auctionFrame.autoBidButton:SetText("Автоставка")
+    end
+end
+
+local function ProcessAutoBid()
+    if not state.active or not state.autoBidEnabled or not auctionFrame then return end
+    local now=GetTime()
+    if now < state.autoBidAt then return end
+    local me=ShortName(UnitName("player"))
+    if not me then StopAutoBid(); return end
+    local ep=GetEP(me)
+    if not ep then StopAutoBid(); return end
+    local cap=math.min(ep,state.autoBidLimit or 0)
+    if cap < MIN_BID then StopAutoBid(); return end
+    local leader=GetLeadingBid()
+    if leader and ShortName(leader.name)==me and
+       ((state.bidOff[leader.name] and true or false) == (not state.mainBid)) then
+        state.autoBidAt=now+0.2
+        return
+    end
+    local own=state.bids[me] or 0
+    if state.autoBidPending then
+        if own >= state.autoBidPending then
+            state.autoBidPending=nil
+            state.autoBidAt=now+0.1+math.random()*0.2
+        elseif now - (state.autoBidSentAt or 0) < 2.5 then
+            state.autoBidAt=now+0.15
+            return
+        else
+            state.autoBidPending=nil
+        end
+    end
+    local target=math.max(MIN_BID,own+MIN_STEP,(leader and leader.amount+MIN_STEP or MIN_BID))
+    if target>cap then StopAutoBid(); return end
+    if SendBidAmount(target) then
+        state.autoBidPending=target
+        state.autoBidSentAt=now
+        state.autoBidAt=now+0.1+math.random()*0.2
+    else
+        StopAutoBid()
+    end
+end
+
 local function HighestOtherBid(name, isOff)
     local highest = nil
     for bidder, amount in pairs(state.bids) do
@@ -1150,6 +1361,18 @@ local function RefreshAuctionFrame()
     if auctionFrame.mainCheckBox then
         auctionFrame.mainCheckBox:SetChecked(state.mainBid and true or false)
     end
+    if auctionFrame.bossCheckBox then
+        auctionFrame.bossCheckBox:SetChecked(state.bossAward and true or false)
+        if IsAuctionOwner() and CanManageAuction() then
+            auctionFrame.bossCheckBox:Enable()
+        else
+            auctionFrame.bossCheckBox:Disable()
+        end
+    end
+    if auctionFrame.controls then
+        if IsPlayerMasterLooter() or IsAuctionOwner() then auctionFrame.controls:Show()
+        else auctionFrame.controls:Hide() end
+    end
 
     local sorted = GetSortedBids()
     local total = #sorted
@@ -1231,6 +1454,8 @@ local function EndAuctionLocal()
     wipe(state.excludedBids)
     state.includeOff = false
     state.mainBid = true
+    state.bossAward = false
+    StopAutoBid()
     state.bidOrder = 0
     if auctionFrame and auctionFrame.manualEPBox then
         auctionFrame.manualEPBox:SetText("")
@@ -1275,6 +1500,8 @@ local function StartAuction(itemLink, texture, bag, slot)
     wipe(state.excludedBids)
     state.includeOff = false
     state.mainBid = true
+    state.bossAward = false
+    StopAutoBid()
     state.bidOrder = 0
 
     if logFrame then
@@ -1289,13 +1516,13 @@ end
 
 local function RejectMinStep(name)
     if CanManageAuction() then
-        SendAddonChat(name .. " Минимальный шаг " .. MIN_STEP, "RAID")
+        ImmediateBidChat(name .. " Минимальный шаг " .. MIN_STEP, IsDebugChat() and "SAY" or "RAID")
     end
 end
 
 local function RejectInsufficientEP(name)
     if CanManageAuction() then
-        SendAddonChat(name .. " Недостаточно EP", "RAID")
+        ImmediateBidChat(name .. " Недостаточно EP", IsDebugChat() and "SAY" or "RAID")
     end
 end
 
@@ -1396,6 +1623,7 @@ local function AnnounceWinner()
     local sorted = GetSortedBids()
     if #sorted == 0 then
         SendAddonChat("Аукцион завершён без ставок: " .. state.itemLink, "RAID")
+        AwardAuctionBoss()
         SendSync("E")
         EndAuctionLocal()
         return
@@ -1404,6 +1632,7 @@ local function AnnounceWinner()
     local leading = GetLeadingBid()
     if not leading then
         SendAddonChat("Аукцион завершён без ставок: " .. state.itemLink, "RAID")
+        AwardAuctionBoss()
         SendSync("E")
         EndAuctionLocal()
         return
@@ -1462,6 +1691,7 @@ local function AnnounceWinner()
     local msg = string.format("EProll: %s отдан %s, за %d EP", state.itemLink, winner, amount)
     SendAddonChat(msg, "GUILD")
     RecordWonItem(state.itemLink, winner, amount)
+    AwardAuctionBoss()
     SendSync("E")
 
     EndAuctionLocal()
@@ -1482,6 +1712,7 @@ local function DeductManualEP()
     local sorted = GetSortedBids()
     if #sorted == 0 then
         SendAddonChat("Аукцион завершён без ставок: " .. state.itemLink, "RAID")
+        AwardAuctionBoss()
         SendSync("E")
         EndAuctionLocal()
         return
@@ -1490,6 +1721,7 @@ local function DeductManualEP()
     local leading = GetLeadingBid()
     if not leading then
         SendAddonChat("Аукцион завершён без ставок: " .. state.itemLink, "RAID")
+        AwardAuctionBoss()
         SendSync("E")
         EndAuctionLocal()
         return
@@ -1547,39 +1779,10 @@ local function DeductManualEP()
     local msg = string.format("EProll: %s отдан %s, за %d EP", state.itemLink, winner, amount)
     SendAddonChat(msg, "GUILD")
     RecordWonItem(state.itemLink, winner, amount)
+    AwardAuctionBoss()
     SendSync("E")
 
     EndAuctionLocal()
-end
-
-local function RaiseBidBy50()
-    if not state.active then return end
-
-    local leading = GetLeadingBid()
-    if leading and ShortName(leading.name) == ShortName(UnitName("player")) then
-        return
-    end
-
-    local amount = MIN_BID
-    if leading then
-        amount = leading.amount + MIN_STEP
-    end
-
-    local bidMessage = tostring(amount)
-    if not state.mainBid then
-        bidMessage = bidMessage .. " офф"
-    end
-
-    if IsDebugChat() then
-        RawSendChat(bidMessage, "SAY")
-        return
-    end
-
-    if GetNumRaidMembers() > 0 then
-        RawSendChat(bidMessage, "RAID")
-    else
-        Notify("Вне рейда включите Чат для отладки, чтобы сделать ставку.")
-    end
 end
 
 local function AddBackgroundImage(parent, texturePath, alpha)
@@ -2019,7 +2222,7 @@ local function CreateAuctionFrame()
     local controls = CreateFrame("Frame", nil, f)
     controls:SetWidth(206)
     controls:SetHeight(56)
-    controls:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 0, 8)
+    controls:SetPoint("TOPLEFT", f, "BOTTOMLEFT", 0, -1)
     controls:SetBackdrop({
         bgFile = "Interface\\DialogFrame\\UI-DialogBox-Background",
         edgeFile = "Interface\\DialogFrame\\UI-DialogBox-Border",
@@ -2046,8 +2249,8 @@ local function CreateAuctionFrame()
     raise:SetWidth(42)
     raise:SetHeight(20)
     raise:SetPoint("TOPLEFT", controls, "TOPLEFT", 68, -5)
-    raise:SetText("+50")
-    raise:SetScript("OnClick", RaiseBidBy50)
+    raise:SetText("Лог")
+    raise:SetScript("OnClick", ToggleLogFrame)
     f.raiseButton = raise
 
     local winner = CreateFrame("Button", nil, controls, "UIPanelButtonTemplate")
@@ -2063,13 +2266,13 @@ local function CreateAuctionFrame()
     logButton:SetHeight(20)
     logButton:SetPoint("TOPLEFT", controls, "TOPLEFT", 8, -31)
     logButton:SetText("Лог")
-    logButton:SetScript("OnClick", ToggleLogFrame)
+    logButton:Hide()
     f.logButton = logButton
 
     local manualEPBox = CreateFrame("EditBox", "EProllManualEPBox", controls, "InputBoxTemplate")
-    manualEPBox:SetWidth(54)
+    manualEPBox:SetWidth(108)
     manualEPBox:SetHeight(20)
-    manualEPBox:SetPoint("LEFT", logButton, "RIGHT", 6, 0)
+    manualEPBox:SetPoint("LEFT", controls, "LEFT", 8, 0)
     manualEPBox:SetAutoFocus(false)
     manualEPBox:SetNumeric(true)
     manualEPBox:SetMaxLetters(7)
@@ -2106,13 +2309,95 @@ local function CreateAuctionFrame()
     f.manualEPBox = manualEPBox
 
     local manualEPButton = CreateFrame("Button", nil, controls, "UIPanelButtonTemplate")
-    manualEPButton:SetWidth(80)
+    manualEPButton:SetWidth(82)
     manualEPButton:SetHeight(20)
-    manualEPButton:SetPoint("LEFT", manualEPBox, "RIGHT", 4, 0)
+    manualEPButton:SetPoint("TOPLEFT", winner, "BOTTOMLEFT", 0, -6)
     manualEPButton:SetText("Победитель")
     manualEPButton:SetScript("OnClick", DeductManualEP)
     f.manualEPButton = manualEPButton
+    manualEPBox:ClearAllPoints()
+    manualEPBox:SetPoint("TOPLEFT", controls, "TOPLEFT", 8, -31)
+    manualEPBox:SetPoint("RIGHT", manualEPButton, "LEFT", -6, 0)
+    manualEPBox:SetHeight(20)
     f.controls = controls
+    local bossCheck = CreateFrame("CheckButton",nil,controls,"UICheckButtonTemplate")
+    bossCheck:SetWidth(20); bossCheck:SetHeight(20)
+    bossCheck:SetPoint("TOPLEFT",controls,"TOPLEFT",8,-5)
+    local bossLabel=bossCheck:CreateFontString(nil,"OVERLAY","GameFontNormalSmall")
+    bossLabel:SetPoint("LEFT",bossCheck,"RIGHT",-1,0)
+    bossLabel:SetText("Босс")
+    bossCheck:SetChecked(false)
+    bossCheck:SetScript("OnClick",function(self)
+      if not IsAuctionOwner() or not CanManageAuction() then
+        self:SetChecked(false)
+        LocalPrint("Включить награду за босса может только организатор аукциона.")
+        return
+      end
+      state.bossAward=self:GetChecked() and true or false
+      if state.bossAward then
+        local boss,key,reason=FindBossForItem(state.itemLink)
+        if boss then
+          LocalPrint("Босс определён по базе: "..boss[1]..", награда +"..boss[2].." EP.")
+        else
+          LocalPrint("Босс пока не распознан: "..tostring(reason)..". При завершении начисление будет пропущено.")
+        end
+      end
+    end)
+    f.bossCheckBox=bossCheck
+    local side=CreateFrame("Frame","EProllAutoBidPanel",f)
+    side:SetWidth(128); side:SetHeight(138)
+    side:SetPoint("TOPRIGHT",f,"TOPLEFT",-1,-31)
+    side:SetBackdrop({bgFile="Interface\\DialogFrame\\UI-DialogBox-Background",
+       edgeFile="Interface\\DialogFrame\\UI-DialogBox-Border",
+       tile=true,tileSize=32,edgeSize=16,
+       insets={left=5,right=5,top=5,bottom=5}})
+    side:SetBackdropColor(0,0,0,0.82)
+    side:SetBackdropBorderColor(0.58,0.45,0.22,0.9)
+    local limit=CreateFrame("EditBox","EProllAutoBidLimit",side,"InputBoxTemplate")
+    limit:SetWidth(94);limit:SetHeight(18)
+    limit:SetPoint("TOP",side,"TOP",0,-13)
+    limit:SetAutoFocus(false)
+    limit:SetNumeric(true)
+    limit:SetMaxLetters(7)
+    limit:SetScript("OnEscapePressed",function(self) self:ClearFocus() end)
+    limit:SetScript("OnEnterPressed",function(self) self:ClearFocus() end)
+    f.autoBidLimitBox=limit
+    local toggle=CreateFrame("Button",nil,side,"UIPanelButtonTemplate")
+    toggle:SetWidth(94);toggle:SetHeight(19)
+    toggle:SetPoint("TOP",limit,"BOTTOM",0,-2)
+    toggle:SetText("Автоставка")
+    toggle:SetScript("OnClick",function(self)
+      if state.autoBidEnabled then StopAutoBid(); return end
+      local maximum=tonumber(limit:GetText())
+      if not maximum or maximum<MIN_BID then
+        Notify("Укажите лимит автоставки от 100 EP")
+        return
+      end
+      state.autoBidLimit=math.floor(maximum)
+      state.autoBidEnabled=true
+      state.autoBidPending=nil
+      state.autoBidAt=GetTime()+0.1+math.random()*0.2
+      self:SetText("Стоп")
+    end)
+    f.autoBidButton=toggle
+    local mainLabel=mainText
+    mainCheck:SetParent(side)
+    mainCheck:ClearAllPoints()
+    mainCheck:SetPoint("TOPLEFT",side,"TOPLEFT",66,-104)
+    if mainLabel then
+      mainLabel:ClearAllPoints()
+      mainLabel:SetPoint("LEFT",mainCheck,"RIGHT",-2,0)
+    end
+    for i,entry in ipairs({{100,7,-58},{200,66,-58},{300,7,-81},{500,66,-81},{1000,7,-104}}) do
+      local amount=entry[1]
+      local b=CreateFrame("Button",nil,side,"UIPanelButtonTemplate")
+      b:SetWidth(amount==1000 and 56 or 54)
+      b:SetHeight(19)
+      b:SetPoint("TOPLEFT",side,"TOPLEFT",entry[2],entry[3])
+      b:SetText("+"..amount)
+      b:SetScript("OnClick",function() RaiseBidBy(amount) end)
+    end
+    f.autoBidPanel=side
 
     local close = CreateFrame("Button", nil, f, "UIPanelCloseButton")
     close:SetPoint("TOPRIGHT", f, "TOPRIGHT", -3, -3)
@@ -2370,6 +2655,8 @@ local function HandleSyncMessage(message, sender)
         wipe(state.excludedBids)
         state.includeOff = false
         state.mainBid = true
+        state.bossAward = false
+        StopAutoBid()
         state.bidOrder = 0
         if logFrame then logFrame:Hide() end
         RefreshAuctionFrame()
@@ -2836,6 +3123,32 @@ SlashCmdList["EPROLL"] = function(msg)
     OpenOptions()
 end
 
+SLASH_EPROLLBOSS1 = "/eprollboss"
+SlashCmdList["EPROLLBOSS"] = function(input)
+    input=tostring(input or "")
+    local item=string.match(input,"%S") and input or (state.active and state.itemLink)
+    if not item then
+        LocalPrint("Для проверки введите /eprollboss 50014 или откройте аукцион.")
+        return
+    end
+    local itemID=BossItemID(item)
+    local boss,key,reason=FindBossForItem(item)
+    LocalPrint("Предмет: "..tostring(itemID or "?")..", режим: "..tostring(CurrentRaidMode() or "не определён")..".")
+    if boss then
+        LocalPrint("База AtlasLoot: "..boss[1]..", +"..boss[2].." EP ("..key.."), поиск: "..reason..".")
+    else
+        LocalPrint("Источник не определён по базе: "..tostring(reason)..".")
+    end
+    if state.active then
+        LocalPrint("Чекбокс Босс: "..(state.bossAward and "ВКЛ" or "ВЫКЛ")..
+          ", организатор: "..(IsAuctionOwner() and "да" or "нет")..
+          ", право завершить: "..(CanManageAuction() and "да" or "нет")..".")
+    end
+    if EPGP and type(EPGP.CanQueueMassEP)=="function" and boss then
+        LocalPrint("EPGP разрешает очередь: "..(EPGP:CanQueueMassEP(boss[1],boss[2]) and "да" or "нет")..".")
+    end
+end
+
 SLASH_EPROLLWINDOW1 = "/epr"
 SlashCmdList["EPROLLWINDOW"] = function(msg)
     if not state.active then
@@ -2865,6 +3178,7 @@ frame:RegisterEvent("TRADE_CLOSED")
 frame:RegisterEvent("UI_INFO_MESSAGE")
 
 frame:SetScript("OnUpdate", function(self, elapsed)
+    if state.autoBidEnabled then ProcessAutoBid() end
     if recentTrade and not recentTrade.completed and recentTrade.accepted
         and GetTime() - recentTrade.closedAt >= 1.5 then
         local after = CountBagItemCopies()

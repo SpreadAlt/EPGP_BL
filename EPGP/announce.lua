@@ -3,11 +3,11 @@ local mod = EPGP:NewModule("announce")
 local Debug = LibStub("LibDebug-1.0")
 local L = LibStub("AceLocale-3.0"):GetLocale("EPGP")
 
-local SendChatMessage = _G.SendChatMessage
-if ChatThrottleLib then
-  SendChatMessage = function(...)
-                      ChatThrottleLib:SendChatMessage("NORMAL", "EPGP", ...)
-                    end
+local function SendChatMessage(...)
+  if _G.EPGPBL_ChatSend then
+    return _G.EPGPBL_ChatSend(...)
+  end
+  return _G.SendChatMessage(...)
 end
 
 local function ChatSafeText(text)
@@ -22,27 +22,62 @@ local function ChatSafeText(text)
   return text
 end
 
+local function SplitAnnouncement(text)
+  local prefix = "EPGP:"
+  local maxBytes = 250
+  local buffer = prefix
+  local hasText = false
+
+  local function FlushPart()
+    if hasText then
+      return buffer
+    end
+  end
+
+  local chunks = {}
+  for word in string.gmatch(text, "%S+") do
+    while #word > 0 do
+      local candidate = buffer .. " " .. word
+      if #candidate <= maxBytes then
+        buffer = candidate
+        hasText = true
+        word = ""
+      else
+        if hasText then
+          chunks[#chunks + 1] = FlushPart()
+          buffer = prefix
+          hasText = false
+        else
+          local allowed = maxBytes - #prefix - 1
+          local cut = math.min(#word, allowed)
+          while cut > 1 do
+            local following = string.byte(word, cut + 1)
+            if not following or following < 128 or following > 191 then break end
+            cut = cut - 1
+          end
+          chunks[#chunks + 1] = prefix .. " " .. string.sub(word, 1, cut)
+          word = string.sub(word, cut + 1)
+        end
+      end
+    end
+  end
+  if hasText then chunks[#chunks + 1] = buffer end
+  return chunks
+end
+
 function mod:AnnounceTo(medium, fmt, ...)
   if not medium then return end
 
   local channel = GetChannelName(self.db.profile.channel or 0)
 
-  -- Override raid and party if we are not grouped
   if (medium == "RAID" or medium == "GUILD") and not UnitInRaid("player") then
     medium = "GUILD"
   end
 
   local msg = ChatSafeText(string.format(fmt, ...))
-  local str = "EPGP:"
-  for _,s in pairs({strsplit(" ", msg)}) do
-    if #str + #s >= 250 then
-      SendChatMessage(str, medium, nil, channel)
-      str = "EPGP:"
-    end
-    str = str .. " " .. s
+  for _, part in ipairs(SplitAnnouncement(msg)) do
+    SendChatMessage(part, medium, nil, channel, self.massUrgent)
   end
-
-  SendChatMessage(str, medium, nil, channel)
 end
 
 function mod:Announce(fmt, ...)
@@ -96,8 +131,10 @@ end
 
 function mod:MassEPStart(event_name, names, reason, amount,
                          extras_names, extras_reason, extras_amount)
+  self.massUrgent = true
   self:MassEPAward(event_name, names, reason, amount,
                    extras_names, extras_reason, extras_amount)
+  self.massUrgent = nil
 end
 
 function mod:MassGPAward(event_name, names, reason, amount, extras_names, extras_reason, extras_amount)
@@ -111,7 +148,9 @@ function mod:MassGPAward(event_name, names, reason, amount, extras_names, extras
 end
 
 function mod:Decay(event_name, decay_p)
-  mod:Announce(L["Decay of EP/GP by 10%% + 150"], decay_p)
+  self.massUrgent = true
+  mod:Announce("Срез EP: 10%% + 150")
+  self.massUrgent = nil
 end
 
 function mod:StartRecurringAward(event_name, reason, amount, mins)

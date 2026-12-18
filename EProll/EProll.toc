@@ -1,9 +1,11 @@
 ## Interface: 30300
 ## Title: EProll
-## Notes: |@Version: 999999@|EProll
+## Notes: |@Version: 999999@| EProll
 ## Author: Altruist
-## Version: 1.5.0
+## Version: 1.5.1
 ## SavedVariables: EProllDB
 
 Bindings.xml
+chat_delivery.lua
+BossLootDB.lua
 EProll.lua

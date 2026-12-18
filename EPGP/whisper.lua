@@ -4,11 +4,11 @@ local L = LibStub("AceLocale-3.0"):GetLocale("EPGP")
 
 local senderMap = {}
 
-local SendChatMessage = _G.SendChatMessage
-if ChatThrottleLib then
-  SendChatMessage = function(...)
-                      ChatThrottleLib:SendChatMessage("NORMAL", "EPGP", ...)
-                    end
+local function SendChatMessage(...)
+  if _G.EPGPBL_ChatSend then
+    return _G.EPGPBL_ChatSend(...)
+  end
+  return _G.SendChatMessage(...)
 end
 
 function mod:CHAT_MSG_WHISPER(event_name, msg, sender)

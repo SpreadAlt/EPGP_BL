@@ -14,7 +14,7 @@
 ## Author: Corg, fxpw and fallafell
 ## X-Category: Guild
 ## X-Website: http://www.wowace.com/addons/epgp-attendance/
-## Notes: |@Version: 999999@|EPGP_Attendance is a mod that estimates raid attendance based on observed changes in EP.
+## Notes: |@Version: 999999@| EPGP_Attendance is a mod that estimates raid attendance based on observed changes in EP.
 ## SavedVariables: EPGPAttendanceDB
 
 ## RequiredDeps: EPGP
